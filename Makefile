@@ -6,12 +6,23 @@
 #
 # Build:        make
 # Debug build:  make DEBUG=1        (adds FW2GO_DEBUG -> kernel log enabled)
-# Load:    sudo insmod fw2go.ko                 (or: sudo insmod fw2go.ko block_port=2323)
-# Check:   modinfo fw2go.ko ; lsmod | grep fw2go ; sudo dmesg | tail
-# Unload:  sudo rmmod fw2go
+# Load:         sudo insmod fw2go_nat.ko allow_ip=<src> [port=<N>] [target_port=<N>]
+#               insmod does not pull dependencies -- ensure nf_nat + nf_conntrack
+#               are loaded first (`sudo modprobe nf_nat nf_conntrack`), or load
+#               with `sudo modprobe ./fw2go_nat.ko ...`.
+# Check:        modinfo fw2go_nat.ko ; lsmod | grep fw2go_nat
+# Unload:       sudo rmmod fw2go_nat
+#
+# If fw2go.c is present in this directory it is built too (it is a separate,
+# independent module); if absent, only fw2go_nat is built. See below.
 
-obj-m += fw2go.o
-obj-m += fw2go_nat.o   # illustrative NAT example; see caveats in fw2go_nat.c
+# Build only the modules whose .c is actually present. Kbuild otherwise aborts
+# the whole build with "No rule to make target 'fw2go.o'" when a source file is
+# missing (partial checkout, GitHub tarball, different tree layout) -- even if
+# the module you actually want is sitting right there. fw2go_nat.c is the
+# illustrative NAT example; see its header for caveats.
+MODDIR := $(or $(src),$(dir $(lastword $(MAKEFILE_LIST))))
+obj-m += $(foreach m,fw2go fw2go_nat,$(if $(wildcard $(MODDIR)$(m).c),$(m).o))
 
 # Logging is compile-time. `make DEBUG=1` defines FW2GO_DEBUG, which turns the
 # FW2GO_LOG() calls in both modules into real pr_info() lines. The default

@@ -17,6 +17,26 @@
  *    packet is dropped as a martian.
  *  - struct nf_nat_range2 and the setup/registration APIs have changed across
  *    kernel versions; this targets 4.19+.
+ *
+ * Build: `make` builds whatever .c files are present (the Makefile filters
+ * obj-m), so this module on its own is enough; fw2go.c is not required.
+ * `make DEBUG=1` turns the FW2GO_LOG() lines below into real pr_info() calls.
+ *
+ * Usage -- everything is set on the insmod line, no wrapper needed:
+ *
+ *   sudo modprobe nf_nat                # insmod does NOT pull dependencies;
+ *                                       # load nf_nat/nf_conntrack first (or
+ *                                       # use `modprobe ./fw2go_nat.ko ...`)
+ *   sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
+ *   sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1   # required: target is lo
+ *   ...
+ *   sudo rmmod fw2go_nat
+ *   sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
+ *
+ * Params (all read-once at load time):
+ *   allow_ip     source IPv4 allowed to connect        (REQUIRED)
+ *   port         port clients hit on this host         (default 8080)
+ *   target_port  loopback port to deliver to           (default: = port)
  */
 
 #include <linux/module.h>
@@ -33,9 +53,10 @@
 #include <net/netfilter/nf_conntrack.h>   /* nf_ct_get, nf_conn, ip_conntrack_info */
 #include <net/netfilter/nf_nat.h>         /* nf_nat_setup_info, nf_nat_range2, manip */
 
-static char *allow_ip = "203.0.113.5";
+/* Required: insmod passes allow_ip=<src>; empty means "not set" and load fails. */
+static char *allow_ip;
 module_param(allow_ip, charp, 0444);
-MODULE_PARM_DESC(allow_ip, "Only DNAT connections originating from this source IPv4");
+MODULE_PARM_DESC(allow_ip, "Only DNAT connections originating from this source IPv4 (required)");
 
 /* Port clients connect to on THIS host. */
 static unsigned short port = 8080;
@@ -138,11 +159,18 @@ static unsigned int fw2go_nat_hook(void *priv, struct sk_buff *skb,
     return nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST);
 }
 
-/* Invalid allow_ip is reported only through the return value (-EINVAL aborts
- * the insmod); nothing is written to the kernel log on any path. */
+/* A bad or missing allow_ip, an out-of-range port, or a failed registration all
+ * abort the insmod through the return value; nothing is written to the kernel
+ * log on any path. insmod reports only "-1 Invalid argument" / "-1 Operation
+ * not permitted", so check the three params first if a load fails. */
 static int __init fw2go_nat_init(void)
 {
     int ret;
+
+    /* No default: with no allow_ip the module would DNAT every source, so
+     * refuse to load rather than accept traffic that was not asked for. */
+    if (!allow_ip || !*allow_ip)
+        return -EINVAL;
 
     if (in4_pton(allow_ip, -1, (u8 *)&allow_addr, -1, NULL) != 1)
         return -EINVAL;
