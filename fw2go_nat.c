@@ -50,31 +50,62 @@ static unsigned int fw2go_nat_hook(void *priv, struct sk_buff *skb,
                                   const struct nf_hook_state *state)
 {
     struct nf_conn *ct;
-    enum ip_conntrack_info ctinfo;
+    enum ip_conntrack_info ctinfo = 0;
     struct nf_nat_range2 range;
     struct iphdr *iph;
     struct tcphdr *tcph, _tcph;
 
-    ct = nf_ct_get(skb, &ctinfo);
-    if (!ct)
+    iph = ip_hdr(skb);
+    ct  = nf_ct_get(skb, &ctinfo);
+
+    /*
+     * Trace BEFORE every guard, so the log distinguishes the two failure
+     * modes that look identical from outside: "the hook never ran for this
+     * packet" (nothing printed) vs. "a guard below bailed" (a skip line).
+     * Do not move this below the guards.
+     *
+     * FW2GO_LOG() is rate limited; `sysctl -w kernel.printk_ratelimit=0`
+     * while testing, or unrelated traffic can eat the budget and swallow
+     * the very line you are looking for.
+     */
+    if (!iph) {
+        FW2GO_LOG("seen: no IPv4 header\n");
+        return NF_ACCEPT;
+    }
+    FW2GO_LOG("seen: %pI4 -> %pI4 proto=%u ct=%s ctinfo=%d\n",
+              &iph->saddr, &iph->daddr, iph->protocol,
+              ct ? "yes" : "no", ct ? (int)ctinfo : -1);
+
+    if (!ct) {
+        FW2GO_LOG("skip: untracked -- conntrack hooks not registered?\n");
         return NF_ACCEPT;                 /* untracked flow -> leave alone     */
+    }
 
     /* Set the mapping up exactly once, on the first packet of the flow. */
-    if (ctinfo != IP_CT_NEW)
+    if (ctinfo != IP_CT_NEW) {
+        FW2GO_LOG("skip: ctinfo=%d, not IP_CT_NEW (stale ct? conntrack -D)\n",
+                  (int)ctinfo);
         return NF_ACCEPT;
+    }
 
-    iph = ip_hdr(skb);
-    if (!iph || iph->protocol != IPPROTO_TCP)
+    if (iph->protocol != IPPROTO_TCP) {
+        FW2GO_LOG("skip: proto=%u, not TCP\n", iph->protocol);
         return NF_ACCEPT;
+    }
 
     /* skb_header_pointer handles non-linear skbs safely (vs. raw pointer math). */
     tcph = skb_header_pointer(skb, iph->ihl * 4, sizeof(_tcph), &_tcph);
-    if (!tcph)
+    if (!tcph) {
+        FW2GO_LOG("skip: TCP header not in linear data\n");
         return NF_ACCEPT;
+    }
 
     /* The access policy: only our one source IP, only tcp/8080. */
-    if (iph->saddr != allow_addr || tcph->dest != htons(8080))
+    if (iph->saddr != allow_addr || tcph->dest != htons(8080)) {
+        FW2GO_LOG("skip: saw %pI4:%u, want %pI4:8080\n",
+                  &iph->saddr, ntohs(tcph->dest), &allow_addr);
         return NF_ACCEPT;
+    }
 
     memset(&range, 0, sizeof(range));
     range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
@@ -97,7 +128,16 @@ static int __init fw2go_nat_init(void)
     nfho.hook     = fw2go_nat_hook;
     nfho.hooknum  = NF_INET_PRE_ROUTING;
     nfho.pf       = NFPROTO_IPV4;
-    nfho.priority = NF_IP_PRI_NAT_DST;    /* -100: the destination-NAT slot    */
+    /*
+     * One step AHEAD of the nf_nat core (NF_IP_PRI_NAT_DST == -100), and still
+     * well behind conntrack (-200). At exactly -100 we run *after* the core
+     * hook whenever a nat table is loaded (iptable_nat registers the core at
+     * -100 first, and equal priority breaks ties by registration order). The
+     * core would then apply an identity mapping to the first packet, which is
+     * rewritten unchanged -- the SYN reaches the real port and gets a RST.
+     * Ahead of it, the core picks up our mapping on the very first packet.
+     */
+    nfho.priority = NF_IP_PRI_NAT_DST - 1;
 
     FW2GO_LOG("REQUIRES conntrack + an active NAT table "
               "(e.g. `modprobe iptable_nat`) and route_localnet=1\n");
