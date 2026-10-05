@@ -1,8 +1,10 @@
 # fw2go
 
-An out-of-tree Linux kernel module that DNATs one source IP hitting one port on host to a loopback service (`127.0.0.1:<target_port>`).
+An out-of-tree Linux kernel module that DNATs one source IP hitting one port on
+this host to a loopback service (`127.0.0.1:<target_port>`).
 
-It registers through `nf_nat_ipv4_register_fn()` — the same path `iptable_nat` and nft `nat` chains use.
+It registers through `nf_nat_ipv4_register_fn()` — the same path `iptable_nat`
+and nft `nat` chains use — so no `nft`/`iptables` NAT table needs to exist.
 
 ```
 client 172.16.190.135 ──▶ this host 172.16.190.134:8443
@@ -39,7 +41,7 @@ none of the log format strings.
 sudo modprobe nf_nat            # nf_nat depends on nf_conntrack; this gets both
 sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1
 
-sudo insmod fw2go_nat.ko \
+sudo insmod fw2go.ko \
     allow_ip=172.16.190.135 \
     port=8443 \
     target_port=8080
@@ -51,12 +53,17 @@ Verify the dependencies are up before inserting:
 lsmod | grep -E 'nf_nat|nf_conntrack'    # both must be listed
 ```
 
-Skipping could give the load error:
+Skipping could give the classic load error:
 
 ```
-modprobe: ERROR: could not insert 'fw2go_nat': Unknown symbol in module
-fw2go_nat: Unknown symbol nf_nat_setup_info (err -2)
+modprobe: ERROR: could not insert 'fw2go': Unknown symbol in module
+fw2go: Unknown symbol nf_nat_setup_info (err -2)
 ```
+
+`err -2` is `ENOENT`: the symbol is referenced but no loaded module exports it.
+`nf_nat` supplies `nf_nat_setup_info`, `nf_nat_ipv4_register_fn` and
+`nf_nat_ipv4_unregister_fn`; `nf_conntrack` supplies `nf_ct_netns_get` and
+`nf_ct_netns_put`.
 
 ## Parameters
 
@@ -71,32 +78,32 @@ All three are read once, at load time. There is no runtime reconfiguration.
 Inspect what took effect:
 
 ```sh
-cat /sys/module/fw2go_nat/parameters/allow_ip
-cat /sys/module/fw2go_nat/parameters/port
-cat /sys/module/fw2go_nat/parameters/target_port
-modinfo fw2go_nat.ko | grep parm
+cat /sys/module/fw2go/parameters/allow_ip
+cat /sys/module/fw2go/parameters/port
+cat /sys/module/fw2go/parameters/target_port
+modinfo fw2go.ko | grep parm
 ```
 
 ### Common combinations
 
 ```sh
 # Simplest: same port in and out, one source, default 8080
-sudo insmod fw2go_nat.ko allow_ip=172.16.190.135
+sudo insmod fw2go.ko allow_ip=172.16.190.135
 
 # Expose 8443, deliver to loopback 8080
-sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
+sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 
 # Expose 8080, deliver to a different loopback port
-sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8080 target_port=9090
+sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8080 target_port=9090
 
 # Non-default interface
-sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=443 target_port=8443
+sudo insmod fw2go.ko allow_ip=172.16.190.135 port=443 target_port=8443
 ```
 
 ## `route_localnet`
 
 Required whenever the DNAT target is `127.0.0.1`. Without it the packet is
-dropped as a 'martian' and the connection resets — it looks exactly like the
+dropped as a martian and the connection resets — it looks exactly like the
 module doing nothing.
 
 ```sh
@@ -121,8 +128,8 @@ sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
 
 ```sh
 # module is loaded, with the parameters you asked for
-lsmod | grep fw2go_nat
-cat /sys/module/fw2go_nat/parameters/allow_ip
+lsmod | grep fw2go
+cat /sys/module/fw2go/parameters/allow_ip
 
 # the nf_nat core hooks are present for IPv4
 nft list hooks | grep -i nf_nat
@@ -136,7 +143,7 @@ With `make DEBUG=1`, the hook traces each packet, including the reason it
 skipped one:
 
 ```sh
-sudo dmesg -w | grep fw2go_nat
+sudo dmesg -w | grep fw2go
 ```
 
 ## Change the settings
@@ -145,33 +152,43 @@ The parameters are fixed at load time, so changing the source IP or port means
 reloading:
 
 ```sh
-sudo rmmod fw2go_nat
-sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
+sudo rmmod fw2go
+sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 ```
 
 ## Unload
 
 ```sh
-sudo rmmod fw2go_nat
+sudo rmmod fw2go
 sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
 ```
 
 ## Troubleshooting
 
-**Load fails with `Invalid argument`.** `allow_ip` is missing or not valid IPv4, or a port is out of range (`1`–`65535`).
+**Load fails with `Invalid argument`.** `allow_ip` is missing or not valid
+IPv4, or a port is out of range (`1`–`65535`). The module logs nothing on any
+failure path, so check the three parameters first.
 
-**Load fails with `unknown symbol` (err -2).** `nf_nat`/`nf_conntrack` aren't loaded.
+**Load fails with `unknown symbol` (err -2).** `nf_nat`/`nf_conntrack` aren't
+loaded. `modprobe` with a path does **not** fix this — it resolves dependencies
+from `depmod`'s database, which a loose `.ko` isn't in. Either
+`sudo modprobe nf_nat` first (Option 1), or install the module so `modprobe`
+can find the dependency (Option 2).
 
 **Client gets a reset, and nothing rewrites.** In order:
 
 1. `route_localnet=1` on the correct ingress interface? (`ip route get`)
-2. Is the source IP exactly what `allow_ip` expects? Check the actual client address.
-3. Stale conntrack entry from an earlier attempt: `sudo conntrack -D -p tcp --dport 8443`. This should be rare.
+2. Is the source IP exactly what `allow_ip` expects — check the actual client
+   address, not the one you assumed.
+3. Stale conntrack entry from an earlier attempt: `sudo conntrack -D -p tcp --dport 8443`
+4. `rp_filter` is usually fine — this module changes the destination, not the
+   source — but `2` (loose) is the safe setting while testing.
 
 
 ## Comparison: doing it with one nft rule instead
 
-If you don't need a loadable module — for example you want the change to be visible and conventional — a single nft NAT rule does the same job:
+If you don't need a loadable module — for example you want the change to be
+visible and conventional — a single nft NAT rule does the same job:
 
 ```sh
 sudo nft -f - <<'EOF'
@@ -190,4 +207,5 @@ EOF
 
 ## License
 
-Dual MIT / GPL-2.0. GPL-2.0 is required to link against the `EXPORT_SYMBOL_GPL` nf_nat registration symbols.
+Dual MIT / GPL-2.0. GPL-2.0 is required to link against the `EXPORT_SYMBOL_GPL`
+nf_nat registration symbols; see `LICENSE`.
