@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0
 /*
  * fw2go_nat - ILLUSTRATIVE in-kernel DNAT via the nf_nat + conntrack core.
  *
@@ -28,6 +28,20 @@
 static char *allow_ip = "203.0.113.5";
 module_param(allow_ip, charp, 0444);
 MODULE_PARM_DESC(allow_ip, "Only DNAT connections originating from this source IPv4");
+
+/*
+ * Logging is a COMPILE-TIME switch (same scheme as fw2go.c): `make DEBUG=1`
+ * emits, the default build compiles every FW2GO_LOG() away to nothing.
+ */
+#ifdef FW2GO_DEBUG
+#define FW2GO_LOG(fmt, ...)                          \
+    do {                                             \
+        if (net_ratelimit())                         \
+            pr_info("fw2go_nat: " fmt, ##__VA_ARGS__); \
+    } while (0)
+#else
+#define FW2GO_LOG(fmt, ...)  do { } while (0)
+#endif
 
 static __be32 allow_addr;                 /* parsed form of allow_ip           */
 static struct nf_hook_ops nfho;
@@ -67,41 +81,39 @@ static unsigned int fw2go_nat_hook(void *priv, struct sk_buff *skb,
     range.min_addr.ip = range.max_addr.ip = htonl(0x7f000001);   /* 127.0.0.1  */
     range.min_proto.tcp.port = range.max_proto.tcp.port = htons(8080);
 
-    net_info_ratelimited("fw2go_nat: DNAT %pI4 -> 127.0.0.1:8080\n", &iph->saddr);
+    FW2GO_LOG("DNAT %pI4 -> 127.0.0.1:8080\n", &iph->saddr);
 
     /* Record destination manipulation; the nf_nat core applies AND reverses it. */
     return nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST);
 }
 
+/* Invalid allow_ip is reported only through the return value (-EINVAL aborts
+ * the insmod); nothing is written to the kernel log on any path. */
 static int __init fw2go_nat_init(void)
 {
-    if (in4_pton(allow_ip, -1, (u8 *)&allow_addr, -1, NULL) != 1) {
-        pr_err("fw2go_nat: invalid allow_ip '%s'\n", allow_ip);
+    if (in4_pton(allow_ip, -1, (u8 *)&allow_addr, -1, NULL) != 1)
         return -EINVAL;
-    }
 
     nfho.hook     = fw2go_nat_hook;
     nfho.hooknum  = NF_INET_PRE_ROUTING;
     nfho.pf       = NFPROTO_IPV4;
     nfho.priority = NF_IP_PRI_NAT_DST;    /* -100: the destination-NAT slot    */
 
-    pr_info("fw2go_nat: loaded; DNAT tcp/8080 from %pI4 to 127.0.0.1:8080\n",
-            &allow_addr);
-    pr_info("fw2go_nat: REQUIRES conntrack + an active NAT table "
-            "(e.g. `modprobe iptable_nat`) and route_localnet=1\n");
+    FW2GO_LOG("REQUIRES conntrack + an active NAT table "
+              "(e.g. `modprobe iptable_nat`) and route_localnet=1\n");
     return nf_register_net_hook(&init_net, &nfho);
 }
 
 static void __exit fw2go_nat_exit(void)
 {
     nf_unregister_net_hook(&init_net, &nfho);
-    pr_info("fw2go_nat: unloaded\n");
+    FW2GO_LOG("unloaded\n");
 }
 
 module_init(fw2go_nat_init);
 module_exit(fw2go_nat_exit);
 
-MODULE_LICENSE("MIT");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("quesadilla");
 MODULE_DESCRIPTION("In-kernel DNAT via nf_nat + conntrack");
 MODULE_VERSION("0.1");

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0
 /*
  */
 
@@ -17,11 +17,27 @@
 static unsigned short block_port;  /* 0 = observe only; otherwise drop TCP to this port */
 module_param(block_port, ushort, 0644);
 MODULE_PARM_DESC(block_port,
-    "TCP destination port to DROP on local input (0 = log only, drop nothing)");
+    "TCP destination port to DROP on local input (0 = drop nothing)");
 
-static bool verbose = true;
-module_param(verbose, bool, 0644);
-MODULE_PARM_DESC(verbose, "Log observed TCP SYNs (rate-limited)");
+/*
+ * Logging is a COMPILE-TIME switch. Build with `make DEBUG=1` and every log
+ * below emits; build the default (DEBUG=0) and the calls compile away to
+ * nothing -- the format strings are not placed in the .ko at all, so there is
+ * nothing in the shipped binary to read back either.
+ *
+ * FW2GO_LOG() still delegates to net_ratelimit() so a debug build can't
+ * flood the ring buffer, and the level stays info: the default console
+ * verbosity (KERN_WARNING+) keeps even a debug build off the console.
+ */
+#ifdef FW2GO_DEBUG
+#define FW2GO_LOG(fmt, ...)                     \
+    do {                                        \
+        if (net_ratelimit())                    \
+            pr_info("fw2go: " fmt, ##__VA_ARGS__); \
+    } while (0)
+#else
+#define FW2GO_LOG(fmt, ...)  do { } while (0)
+#endif
 
 static struct nf_hook_ops nfho;
 
@@ -55,21 +71,22 @@ static unsigned int fw2go_hook(void *priv,
     dport = ntohs(tcph->dest);
 
     if (block_port && dport == block_port) {
-        net_ratelimited_function(pr_warn,
-            "fw2go: DROP TCP %pI4 -> %pI4:%u\n",
-            &iph->saddr, &iph->daddr, dport);
+        FW2GO_LOG("DROP TCP %pI4 -> %pI4:%u\n",
+                  &iph->saddr, &iph->daddr, dport);
         return NF_DROP;
     }
 
-    if (verbose && tcph->syn && !tcph->ack) {
-        net_ratelimited_function(pr_info,
-            "fw2go: SYN %pI4 -> %pI4:%u\n",
-            &iph->saddr, &iph->daddr, dport);
-    }
+    if (tcph->syn && !tcph->ack)
+        FW2GO_LOG("SYN %pI4 -> %pI4:%u\n", &iph->saddr, &iph->daddr, dport);
 
     return NF_ACCEPT;
 }
 
+/*
+ * Registration failure is reported only through the return value: init
+ * returns non-zero and the kernel aborts the insmod, so the caller already
+ * knows it failed. Nothing is written to the kernel log on any path.
+ */
 static int __init fw2go_init(void)
 {
     int ret;
@@ -80,26 +97,23 @@ static int __init fw2go_init(void)
     nfho.priority = NF_IP_PRI_FIRST;    /* run early; pick deliberately in real use */
 
     ret = nf_register_net_hook(&init_net, &nfho);
-    if (ret) {
-        pr_err("fw2go: nf_register_net_hook failed: %d\n", ret);
+    if (ret)
         return ret;
-    }
 
-    pr_info("fw2go: loaded (block_port=%u, verbose=%d) on NF_INET_LOCAL_IN/IPv4\n",
-            block_port, verbose);
+    FW2GO_LOG("loaded (block_port=%u) on NF_INET_LOCAL_IN/IPv4\n", block_port);
     return 0;
 }
 
 static void __exit fw2go_exit(void)
 {
     nf_unregister_net_hook(&init_net, &nfho);
-    pr_info("fw2go: unloaded\n");
+    FW2GO_LOG("unloaded\n");
 }
 
 module_init(fw2go_init);
 module_exit(fw2go_exit);
 
-MODULE_LICENSE("MIT");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("quesadilla");
 MODULE_DESCRIPTION("Netfilter LOCAL_IN hook");
 MODULE_VERSION("0.1");
