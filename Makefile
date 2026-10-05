@@ -16,7 +16,13 @@ obj-m += fw2go_nat.o   # illustrative NAT example; see caveats in fw2go_nat.c
 # Logging is compile-time. `make DEBUG=1` defines FW2GO_DEBUG, which turns the
 # FW2GO_LOG() calls in both modules into real pr_info() lines. The default
 # build compiles them out entirely, including their format strings.
-ccflags-$(DEBUG) += -DFW2GO_DEBUG
+#
+# Note: ccflags-$(DEBUG) would expand to ccflags-1, which Kbuild ignores -- only
+# ccflags-y / ccflags-m are read. Use an explicit conditional; accept 1/y/yes.
+DEBUG ?= 0
+ifneq ($(filter 1 y Y yes,$(DEBUG)),)
+ccflags-y += -DFW2GO_DEBUG
+endif
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
