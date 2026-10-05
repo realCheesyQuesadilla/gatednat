@@ -11,14 +11,6 @@
 # Check:        modinfo fw2go.ko ; lsmod | grep fw2go
 # Unload:       sudo rmmod fw2go
 
-# Build fw2go only if its source is actually present. Kbuild otherwise aborts
-# the whole build with "No rule to make target 'fw2go.o'" when the .c is
-# missing (partial checkout, GitHub tarball, different tree layout). If nothing
-# matches, obj-m is empty and `make` succeeds having built nothing: there is no
-# .ko and no error, so check obj-m first if that happens.
-#
-# $(src) is the directory Kbuild sets to this one; it may or may not carry a
-# trailing slash depending on the kernel/M= form, so normalize it once here.
 MODDIR := $(patsubst %/,%,$(or $(src),$(dir $(lastword $(MAKEFILE_LIST)))))
 obj-m += $(foreach m,fw2go,$(if $(wildcard $(MODDIR)/$(m).c),$(m).o))
 
@@ -49,9 +41,6 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 
-# Kbuild tracks the full compile command in .*.o.cmd, so toggling DEBUG does
-# trigger a rebuild on its own. `make debug` cleans first anyway so you never
-# have to wonder which variant is sitting in the tree.
 .PHONY: debug clean-debug
 debug:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
