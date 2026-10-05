@@ -26,14 +26,6 @@ sudo apt install linux-headers-$(uname -r) build-essential   # Debian/Ubuntu
 sudo dnf install kernel-devel-$(uname -r) gcc make           # Fedora/RHEL
 ```
 
-Confirm the headers match the running kernel — a mismatch is the single most
-common cause of a confusing build:
-
-```sh
-uname -r
-ls -d /lib/modules/$(uname -r)/build
-```
-
 ## Build
 
 ```sh
@@ -43,21 +35,7 @@ make DEBUG=1            # debug build: logs to dmesg via pr_info()
 
 `make DEBUG=1` is compile-time, not a runtime flag. The release build compiles
 the log calls out entirely, so the module emits nothing to `dmesg` and carries
-none of the log format strings:
-
-```
-warning: the compiler differs from the one used to build the kernel
-warning: pahole version differs from the one used to build the kernel
-```
-
-## Load : `insmod` after preloading dependencies (recommended)
-
-`insmod` does **not** resolve dependencies, and neither does `modprobe` when
-handed a bare path — `modprobe` reads dependencies from `modules.dep`, the
-database `depmod` builds, and a loose `.ko` in your home directory is in no
-database. Its own `depends=` field is empty too, because MODPOST only fills
-that in from modules inside the same build. So a path-based `modprobe` behaves
-exactly like `insmod`. Load the dependencies yourself:
+none of the log format strings.
 
 ```sh
 sudo modprobe nf_nat            # nf_nat depends on nf_conntrack; this gets both
