@@ -4,9 +4,7 @@ An out-of-tree Linux kernel module that DNATs one source IP hitting one port on
 this host to a loopback service (`127.0.0.1:<target_port>`).
 
 It registers through `nf_nat_ipv4_register_fn()` — the same path `iptable_nat`
-and nft `nat` chains use — so no `nft`/`iptables` NAT table needs to exist. All
-configuration is passed on the `insmod`/`modprobe` line; there is no wrapper
-script and no userspace component.
+and nft `nat` chains use — so no `nft`/`iptables` NAT table needs to exist.
 
 ```
 client 172.16.190.135 ──▶ this host 172.16.190.134:8443
@@ -39,63 +37,20 @@ ls -d /lib/modules/$(uname -r)/build
 ## Build
 
 ```sh
-make                    # release build: every FW2GO_LOG() compiles away
+make                    # hides logging
 make DEBUG=1            # debug build: logs to dmesg via pr_info()
-make clean
 ```
 
 `make DEBUG=1` is compile-time, not a runtime flag. The release build compiles
 the log calls out entirely, so the module emits nothing to `dmesg` and carries
 none of the log format strings:
 
-```sh
-strings fw2go_nat.ko | grep -c 'fw2go_nat:'    # 0 on release, >0 on DEBUG=1
-```
-
-That removes the *logging*. It does not make the module anonymous — the
-metadata is still in the binary and `modinfo` reads it straight back out:
-
-```sh
-modinfo fw2go_nat.ko
-# description:    In-kernel DNAT via nf_nat + conntrack
-# parm:           allow_ip:Only DNAT connections originating from this source IPv4 (required)
-```
-
-If you need that gone too, blank the `MODULE_DESCRIPTION` and
-`MODULE_PARM_DESC` strings (or drop those lines) before the release build.
-`modinfo` will then show empty fields — but the module name and filename still
-appear, so this is surface reduction, not concealment.
-
-Building against a different tree than the running kernel:
-
-```sh
-make KDIR=/lib/modules/6.12.86+deb13-amd64/build
-```
-
-The Makefile builds only the modules whose `.c` files are present, so
-`fw2go_nat.c` alone is enough (if `fw2go.c` is also present, it builds too —
-it's a separate, independent module). If *no* source matches, the build stops
-with an explicit error rather than silently producing nothing.
-
-### Two warnings you can ignore
-
 ```
 warning: the compiler differs from the one used to build the kernel
 warning: pahole version differs from the one used to build the kernel
 ```
 
-Both are informational and neither stops the build.
-
-- **compiler differs** — Ubuntu's kernel packages are cross-built, so the
-  recorded compiler name is `aarch64-linux-gnu-gcc` while you build natively
-  with `gcc`. Check the *version* after the name; if it matches, this is just
-  the program name. To silence it, make the name match:
-  `sudo ln -sf /usr/bin/gcc /usr/local/bin/aarch64-linux-gnu-gcc && make CC=aarch64-linux-gnu-gcc`
-- **pahole** — BTF debug metadata; install `dwarves` to update the tool, though
-  module BTF also needs a BTF-bearing `vmlinux` that Ubuntu's headers don't
-  ship. The module does not use BTF.
-
-## Load — Option 1: `insmod` after preloading dependencies (recommended)
+## Load : `insmod` after preloading dependencies (recommended)
 
 `insmod` does **not** resolve dependencies, and neither does `modprobe` when
 handed a bare path — `modprobe` reads dependencies from `modules.dep`, the
@@ -120,7 +75,7 @@ Verify the dependencies are up before inserting:
 lsmod | grep -E 'nf_nat|nf_conntrack'    # both must be listed
 ```
 
-Skipping this gives the classic load error:
+Skipping could give the classic load error:
 
 ```
 modprobe: ERROR: could not insert 'fw2go_nat': Unknown symbol in module
@@ -132,34 +87,6 @@ fw2go_nat: Unknown symbol nf_nat_setup_info (err -2)
 `nf_nat_ipv4_unregister_fn`; `nf_conntrack` supplies `nf_ct_netns_get` and
 `nf_ct_netns_put`.
 
-## Load — Option 2: install it, then `modprobe` by name
-
-This is the only way `modprobe` resolves dependencies for you. Installing the
-module puts it in `depmod`'s database, which is where the dependency line comes
-from:
-
-```sh
-sudo install -m 0644 fw2go_nat.ko /lib/modules/$(uname -r)/extra/
-sudo depmod -a
-
-modinfo fw2go_nat | grep depends         # now shows: depends: nf_nat
-
-sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1
-sudo modprobe fw2go_nat allow_ip=172.16.190.135 port=8443 target_port=8080
-```
-
-To have a bare `modprobe fw2go_nat` pick up the parameters on its own, bake them
-into `modprobe.d`:
-
-```sh
-echo 'options fw2go_nat allow_ip=172.16.190.135 port=8443 target_port=8080' \
-    | sudo tee /etc/modprobe.d/fw2go_nat.conf
-```
-
-Note that `/etc/modprobe.d/fw2go_nat.conf` and the `extra/` copy both persist on
-disk, and `lsmod`/`modinfo` will name the module — see *Comparison* below if
-that matters.
-
 ## Parameters
 
 All three are read once, at load time. There is no runtime reconfiguration.
@@ -170,7 +97,7 @@ All three are read once, at load time. There is no runtime reconfiguration.
 | `port` | no | `8080` | Port clients hit on this host. |
 | `target_port` | no | `= port` | Loopback port to deliver to. |
 
-Inspect what actually took effect:
+Inspect what took effect:
 
 ```sh
 cat /sys/module/fw2go_nat/parameters/allow_ip
@@ -192,14 +119,7 @@ sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8080 target_port=9090
 
 # Non-default interface
-sudo sysctl -w net.ipv4.conf.ens18.route_localnet=1
 sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=443 target_port=8443
-```
-
-To find the ingress interface for a given source:
-
-```sh
-ip -4 route get 172.16.190.135 | grep -o 'dev [^ ]*'
 ```
 
 ## `route_localnet`
@@ -258,13 +178,6 @@ sudo rmmod fw2go_nat
 sudo insmod fw2go_nat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 ```
 
-Conntrack entries survive the reload. If you re-point a port that already has
-active flows, the old mappings can shadow the new ones:
-
-```sh
-sudo conntrack -D -p tcp --dport 8443
-```
-
 ## Unload
 
 ```sh
@@ -293,16 +206,6 @@ can find the dependency (Option 2).
 4. `rp_filter` is usually fine — this module changes the destination, not the
    source — but `2` (loose) is the safe setting while testing.
 
-**No `dmesg` output at all.** Expected on a release build — logging is compiled
-out. Rebuild with `make DEBUG=1`. On a debug build, unrelated traffic can eat
-the rate-limit budget, so also run:
-
-```sh
-sudo sysctl -w kernel.printk_ratelimit=0
-```
-
-**Build produces no `.ko` and no error.** An empty `obj-m`. The Makefile now
-turns that into an explicit error naming the directory it looked in.
 
 ## Comparison: doing it with one nft rule instead
 
@@ -323,19 +226,6 @@ table ip fw2go {
 }
 EOF
 ```
-
-The first rule does the DNAT. The second is only needed if the reply is dropped
-as a martian on its way out of `lo`; try without it first.
-
-Trade-offs:
-
-- **nft**: no module, no build, `route_localnet` still required, but the table
-  and rules are plainly visible in `nft list ruleset` to anyone who looks.
-- **module**: nothing in `nft list ruleset`; no rule text to read. It does
-  appear in `lsmod` and in `nft list hooks` as a hook named `fw2go_nat_hook`,
-  and the `.ko` sits on disk somewhere.
-
-Neither hides `route_localnet`, and neither hides from `nft list hooks`.
 
 ## License
 

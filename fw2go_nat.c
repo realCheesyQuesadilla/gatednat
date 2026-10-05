@@ -56,18 +56,15 @@
 /* Required: insmod passes allow_ip=<src>; empty means "not set" and load fails. */
 static char *allow_ip;
 module_param(allow_ip, charp, 0444);
-MODULE_PARM_DESC(allow_ip, "Only DNAT connections originating from this source IPv4 (required)");
 
 /* Port clients connect to on THIS host. */
 static unsigned short port = 8080;
 module_param(port, ushort, 0444);
-MODULE_PARM_DESC(port, "TCP port on this host to accept and DNAT (default 8080)");
 
 /* Where to deliver it on loopback. 0 means "same as port". */
 static unsigned short target_port;
 module_param(target_port, ushort, 0444);
-MODULE_PARM_DESC(target_port,
-                 "Loopback port to deliver to, 127.0.0.1:<target_port> (0 = same as port)");
+MODULE_PARM_DESC(target_port);
 
 /*
  * Logging is a COMPILE-TIME switch (same scheme as fw2go.c): `make DEBUG=1`
@@ -228,5 +225,4 @@ module_exit(fw2go_nat_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("quesadilla");
-MODULE_DESCRIPTION("In-kernel DNAT via nf_nat + conntrack");
 MODULE_VERSION("0.1");
