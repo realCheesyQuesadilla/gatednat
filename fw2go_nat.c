@@ -122,8 +122,22 @@ static unsigned int fw2go_nat_hook(void *priv, struct sk_buff *skb,
  * the insmod); nothing is written to the kernel log on any path. */
 static int __init fw2go_nat_init(void)
 {
+    int ret;
+
     if (in4_pton(allow_ip, -1, (u8 *)&allow_addr, -1, NULL) != 1)
         return -EINVAL;
+
+    /*
+     * Ensure the conntrack hooks exist for IPv4 in init_net, and hold a
+     * reference so they stay up while we are loaded. Since 4.19 conntrack
+     * registers its hooks on demand -- `modprobe nf_conntrack` alone leaves
+     * nf_ct_get() returning NULL, and every packet then silently fails our
+     * first guard. This is the same call iptable_nat/nft_ct make; it is
+     * refcounted and must be paired with nf_ct_netns_put() on the way out.
+     */
+    ret = nf_ct_netns_get(&init_net, NFPROTO_IPV4);
+    if (ret)
+        return ret;
 
     nfho.hook     = fw2go_nat_hook;
     nfho.hooknum  = NF_INET_PRE_ROUTING;
@@ -139,14 +153,25 @@ static int __init fw2go_nat_init(void)
      */
     nfho.priority = NF_IP_PRI_NAT_DST - 1;
 
-    FW2GO_LOG("REQUIRES conntrack + an active NAT table "
-              "(e.g. `modprobe iptable_nat`) and route_localnet=1\n");
-    return nf_register_net_hook(&init_net, &nfho);
+    ret = nf_register_net_hook(&init_net, &nfho);
+    if (ret) {
+        nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+        return ret;
+    }
+
+    /* Note: this module only RECORDS the mapping. The nf_nat core hooks, which
+     * apply it to packets, are registered by an actual nat table instance --
+     * running `iptables -t nat ...` or creating an nft `type nat` chain. That
+     * still has to exist, or the mapping is queued and never used. */
+    FW2GO_LOG("loaded; still needs an active nat table instance for the "
+              "nf_nat core to apply the mapping (route_localnet=1 too)\n");
+    return 0;
 }
 
 static void __exit fw2go_nat_exit(void)
 {
     nf_unregister_net_hook(&init_net, &nfho);
+    nf_ct_netns_put(&init_net, NFPROTO_IPV4);
     FW2GO_LOG("unloaded\n");
 }
 
