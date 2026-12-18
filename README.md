@@ -1,211 +1,99 @@
 # fw2go
 
-An out-of-tree Linux kernel module that DNATs one source IP hitting one port on
-this host to a loopback service (`127.0.0.1:<target_port>`).
+Source-gated, in-kernel DNAT to a loopback (or arbitrary) target, implemented
+against the `nf_nat` lookup API and conntrack. No userspace process, no
+listening socket, and no iptables/nftables rule.
 
-It registers through `nf_nat_ipv4_register_fn()` — the same path `iptable_nat`
-and nft `nat` chains use — so no `nft`/`iptables` NAT table needs to exist.
-
-```
-client 172.16.190.135 ──▶ this host 172.16.190.134:8443
-                            └─DNAT─▶ 127.0.0.1:8080
-```
-
-## Requirements
-
-- Linux 4.19+ (`CONFIG_NF_CONNTRACK`), matching kernel headers installed.
-- `nf_nat` and `nf_conntrack` loaded (see the two load methods below).
-- `route_localnet=1` on the ingress interface — the target is loopback, so
-  without it the rewritten packet is dropped as a martian. This is **not**
-  optional and is not something the module can set for you.
-
-Get the headers:
-
-```sh
-sudo apt install linux-headers-$(uname -r) build-essential   # Debian/Ubuntu
-sudo dnf install kernel-devel-$(uname -r) gcc make           # Fedora/RHEL
+```text
+client:port ──► PRE_ROUTING ──► nf_nat lookup list ──► DNAT target:target_port
+                       │                    (fw2go hook + nf_nat core)
+                       └─ conntrack owns the mapping; replies are reverse-NATed
 ```
 
 ## Build
 
 ```sh
-make                    # hides logging
-make DEBUG=1            # debug build: logs to dmesg via pr_info()
+sudo apt install build-essential linux-headers-$(uname -r)
+make                 # quiet build
+make DEBUG=1         # verbose FW2GO_LOG() build
 ```
 
-`make DEBUG=1` is compile-time, not a runtime flag. The release build compiles
-the log calls out entirely, so the module emits nothing to `dmesg` and carries
-none of the log format strings.
+## Load / unload
 
 ```sh
-sudo modprobe nf_nat            # nf_nat depends on nf_conntrack; this gets both
+sudo modprobe nf_nat                 # insmod does not resolve dependencies
+sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1
 
-sudo insmod fw2go.ko \
-    allow_ip=172.16.190.135 \
-    port=8443 \
-    target_port=8080
+# ... use it ...
+
+sudo rmmod fw2go
+sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
 ```
 
-Verify the dependencies are up before inserting:
-
-```sh
-lsmod | grep -E 'nf_nat|nf_conntrack'    # both must be listed
-```
-
-Skipping could give the classic load error:
-
-```
-modprobe: ERROR: could not insert 'fw2go': Unknown symbol in module
-fw2go: Unknown symbol nf_nat_setup_info (err -2)
-```
-
-`err -2` is `ENOENT`: the symbol is referenced but no loaded module exports it.
-`nf_nat` supplies `nf_nat_setup_info`, `nf_nat_ipv4_register_fn` and
-`nf_nat_ipv4_unregister_fn`; `nf_conntrack` supplies `nf_ct_netns_get` and
-`nf_ct_netns_put`.
+`route_localnet=1` is required on the ingress interface whenever the target is
+a loopback address: a loopback destination arriving on a non-`lo` device is
+otherwise treated as martian. The module does not change sysctls itself.
 
 ## Parameters
 
-All three are read once, at load time. There is no runtime reconfiguration.
+All parameters are read once at load time and exposed root-only under
+`/sys/module/fw2go/parameters/`.
 
-| Parameter | Required | Default | Meaning |
-|---|---|---|---|
-| `allow_ip` | **yes** | — | Source IPv4 allowed to connect. Load fails if absent or unparseable, so the module can never end up DNATing every source. |
-| `port` | no | `8080` | Port clients hit on this host. |
-| `target_port` | no | `= port` | Loopback port to deliver to. |
+| Param | Default | Meaning |
+|---|---|---|
+| `allow_ip` | **required** | Source CIDR, `a.b.c.d` or `a.b.c.d/len`. `/0` is rejected. |
+| `port` | `8080` | Port clients connect to on this host. |
+| `target_ip` | `127.0.0.1` | Address to deliver to. |
+| `target_port` | `= port` | Port to deliver to. |
+| `ifname` | any | Only accept on this ingress interface. |
+| `sport` | any | Only accept this client source port. |
+| `proto` | `tcp` | `tcp` or `udp`. |
+| `nat_priority` | `NF_IP_PRI_NAT_DST` (-100) | Ordering within the nf_nat lookup list (not vs. the core hook). |
+| `flush_on_load` | `1` | Delete matching confirmed conntracks at load. |
+| `flush_on_exit` | `1` | Delete matching confirmed conntracks at unload. |
 
-Inspect what took effect:
+## Why flushing exists
 
-```sh
-cat /sys/module/fw2go/parameters/allow_ip
-cat /sys/module/fw2go/parameters/port
-cat /sys/module/fw2go/parameters/target_port
-modinfo fw2go.ko | grep parm
-```
+The translation is stored in the conntrack entry, not in a module data
+structure. Two consequences:
 
-### Common combinations
+* A flow that was established **before** `insmod` is not `IP_CT_NEW`, so the
+  hook would never see it. `flush_on_load` removes matching entries so the
+  next SYN/flow is redirected.
+* After `rmmod`, existing translated flows keep their NAT until the conntrack
+  times out (the default established-TCP timeout is measured in days).
+  `flush_on_exit` tears them down.
 
-```sh
-# Simplest: same port in and out, one source, default 8080
-sudo insmod fw2go.ko allow_ip=172.16.190.135
+Flush matching uses the original source CIDR, the destination port, and the
+reply tuple's target address/port. With `ifname` set, the conntrack entry does
+not record the ingress interface, so a matching flow that arrived elsewhere can
+also be deleted; disable the flush parameters if that matters.
 
-# Expose 8443, deliver to loopback 8080
-sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
+## Security model / caveats
 
-# Expose 8080, deliver to a different loopback port
-sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8080 target_port=9090
+* The allowlist is source-IP based and spoofable. For TCP the handshake is the
+  real gate; for UDP there is no handshake, so `proto=udp` lets anyone who can
+  spoof `allow_ip` inject one-way datagrams into the target. Use `ifname`,
+  `sport`, or a non-obvious port if that matters.
+* Loading an out-of-tree module taints the kernel and is visible in `dmesg`,
+  `lsmod`/`/proc/modules`, `/sys/module/fw2go/`, and audit records for
+  `finit_module`. Secure Boot / `module_sig_force` may refuse the load.
+* Registered in the initial network namespace only; traffic in other netns is
+  not redirected.
+* Nothing survives a reboot. Making it persistent (`modules-load.d`, initramfs)
+  is a disk artifact and a much larger forensic footprint.
+* `conntrack -L` shows the DNAT'd flows even though no firewall rule exists,
+  and `route_localnet=1` is itself a configuration tell. `flush_on_exit`
+  removes the conntrack evidence but not the load-time artifacts.
+* Use only on systems you are authorized to test.
 
-# Non-default interface
-sudo insmod fw2go.ko allow_ip=172.16.190.135 port=443 target_port=8443
-```
+## Kernel compatibility
 
-## `route_localnet`
+Written against the 7.0.0-43 headers. Two spots are version-sensitive:
 
-Required whenever the DNAT target is `127.0.0.1`. Without it the packet is
-dropped as a martian and the connection resets — it looks exactly like the
-module doing nothing.
-
-```sh
-# current value
-cat /proc/sys/net/ipv4/conf/enp2s0/route_localnet
-
-# set it for the session
-sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1
-
-# ...or for every interface at once
-sudo sysctl -w net.ipv4.conf.all.route_localnet=1
-```
-
-Setting it directly under `/proc/sys` is not persistent; it survives until
-reboot or until you write it back:
-
-```sh
-sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
-```
-
-## Verify
-
-```sh
-# module is loaded, with the parameters you asked for
-lsmod | grep fw2go
-cat /sys/module/fw2go/parameters/allow_ip
-
-# the nf_nat core hooks are present for IPv4
-nft list hooks | grep -i nf_nat
-
-# from the client, then watch the rewrite happen
-curl -v http://172.16.190.134:8443/
-sudo tcpdump -ni enp2s0 port 8443
-```
-
-With `make DEBUG=1`, the hook traces each packet, including the reason it
-skipped one:
-
-```sh
-sudo dmesg -w | grep fw2go
-```
-
-## Change the settings
-
-The parameters are fixed at load time, so changing the source IP or port means
-reloading:
-
-```sh
-sudo rmmod fw2go
-sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
-```
-
-## Unload
-
-```sh
-sudo rmmod fw2go
-sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
-```
-
-## Troubleshooting
-
-**Load fails with `Invalid argument`.** `allow_ip` is missing or not valid
-IPv4, or a port is out of range (`1`–`65535`). The module logs nothing on any
-failure path, so check the three parameters first.
-
-**Load fails with `unknown symbol` (err -2).** `nf_nat`/`nf_conntrack` aren't
-loaded. `modprobe` with a path does **not** fix this — it resolves dependencies
-from `depmod`'s database, which a loose `.ko` isn't in. Either
-`sudo modprobe nf_nat` first (Option 1), or install the module so `modprobe`
-can find the dependency (Option 2).
-
-**Client gets a reset, and nothing rewrites.** In order:
-
-1. `route_localnet=1` on the correct ingress interface? (`ip route get`)
-2. Is the source IP exactly what `allow_ip` expects — check the actual client
-   address, not the one you assumed.
-3. Stale conntrack entry from an earlier attempt: `sudo conntrack -D -p tcp --dport 8443`
-4. `rp_filter` is usually fine — this module changes the destination, not the
-   source — but `2` (loose) is the safe setting while testing.
-
-
-## Comparison: doing it with one nft rule instead
-
-If you don't need a loadable module — for example you want the change to be
-visible and conventional — a single nft NAT rule does the same job:
-
-```sh
-sudo nft -f - <<'EOF'
-table ip fw2go {
-    chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
-        iifname "enp2s0" ip saddr 172.16.190.135 tcp dport 8443 dnat to 127.0.0.1:8080
-    }
-    chain postrouting {
-        type nat hook postrouting priority srcnat; policy accept;
-        oifname "lo" ip daddr 127.0.0.1 tcp dport 8080 snat to 127.0.0.1
-    }
-}
-EOF
-```
-
-## License
-
-Dual MIT / GPL-2.0. GPL-2.0 is required to link against the `EXPORT_SYMBOL_GPL`
-nf_nat registration symbols; see `LICENSE`.
+* `IP_OFFSET` moved between `<uapi/linux/ip.h>` and `<net/ip.h>`; the module
+  carries a fallback definition.
+* `nf_ct_iterate_cleanup_net()` takes `struct nf_ct_iter_data *` on current
+  kernels; older kernels take `(iter, data, portid, report)`. Adjust
+  `fw2go_flush_ct()` if building against an older tree.
