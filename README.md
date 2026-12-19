@@ -1,4 +1,4 @@
-# fw2go
+# gatednat
 
 Source-gated, in-kernel DNAT to a loopback (or arbitrary) target, implemented
 against the `nf_nat` lookup API and conntrack. No userspace process, no
@@ -6,7 +6,7 @@ listening socket, and no iptables/nftables rule.
 
 ```text
 client:port ──► PRE_ROUTING ──► nf_nat lookup list ──► DNAT target:target_port
-                       │                    (fw2go hook + nf_nat core)
+                       │                    (gatednat hook + nf_nat core)
                        └─ conntrack owns the mapping; replies are reverse-NATed
 ```
 
@@ -15,19 +15,19 @@ client:port ──► PRE_ROUTING ──► nf_nat lookup list ──► DNAT ta
 ```sh
 sudo apt install build-essential linux-headers-$(uname -r)
 make                 # quiet build
-make DEBUG=1         # verbose FW2GO_LOG() build
+make DEBUG=1         # verbose GATEDNAT_LOG() build
 ```
 
 ## Load / unload
 
 ```sh
 sudo modprobe nf_nat                 # insmod does not resolve dependencies
-sudo insmod fw2go.ko allow_ip=172.16.190.135 port=8443 target_port=8080
+sudo insmod gatednat.ko allow_ip=172.16.190.135 port=8443 target_port=8080
 sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=1
 
 # ... use it ...
 
-sudo rmmod fw2go
+sudo rmmod gatednat
 sudo sysctl -w net.ipv4.conf.enp2s0.route_localnet=0
 ```
 
@@ -38,7 +38,7 @@ otherwise treated as martian. The module does not change sysctls itself.
 ## Parameters
 
 All parameters are read once at load time and exposed root-only under
-`/sys/module/fw2go/parameters/`.
+`/sys/module/gatednat/parameters/`.
 
 | Param | Default | Meaning |
 |---|---|---|
@@ -77,7 +77,7 @@ also be deleted; disable the flush parameters if that matters.
   spoof `allow_ip` inject one-way datagrams into the target. Use `ifname`,
   `sport`, or a non-obvious port if that matters.
 * Loading an out-of-tree module taints the kernel and is visible in `dmesg`,
-  `lsmod`/`/proc/modules`, `/sys/module/fw2go/`, and audit records for
+  `lsmod`/`/proc/modules`, `/sys/module/gatednat/`, and audit records for
   `finit_module`. Secure Boot / `module_sig_force` may refuse the load.
 * Registered in the initial network namespace only; traffic in other netns is
   not redirected.
@@ -96,4 +96,4 @@ Written against the 7.0.0-43 headers. Two spots are version-sensitive:
   carries a fallback definition.
 * `nf_ct_iterate_cleanup_net()` takes `struct nf_ct_iter_data *` on current
   kernels; older kernels take `(iter, data, portid, report)`. Adjust
-  `fw2go_flush_ct()` if building against an older tree.
+  `gatednat_flush_ct()` if building against an older tree.
