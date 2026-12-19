@@ -246,15 +246,7 @@ static int fw2go_parse_params(void)
 	return 0;
 }
 
-/*
- * Delete confirmed conntracks that carry this rule's fingerprint.  Needed in
- * both directions: before load, an established flow is never IP_CT_NEW, so it
- * would bypass the redirect; after unload, the translation lives in the ct and
- * would otherwise survive until the conntrack times out (days for TCP).
- *
- * Runs under nf_conntrack_mutex (may sleep), from module init/exit only.
- * Returns true to delete.
- */
+
 static int fw2go_ct_match(struct nf_conn *ct, void *data)
 {
 	const struct nf_conntrack_tuple *o, *r;
